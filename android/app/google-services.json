@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "1062838720609",
+    "project_id": "studio-4974390922-a2503",
+    "storage_bucket": "studio-4974390922-a2503.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1062838720609:android:242009fe33e64c52027220",
+        "android_client_info": {
+          "package_name": "com.mycompany.CounterApp"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBkDnjAyZvL8S4UMCE2xr3I4ixUrFq4JxE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1062838720609:android:d82ef98818eb31c2027220",
+        "android_client_info": {
+          "package_name": "com.ridealong.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBkDnjAyZvL8S4UMCE2xr3I4ixUrFq4JxE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

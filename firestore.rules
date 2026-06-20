@@ -1,0 +1,556 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ============================================
+    // Helper Functions
+    // ============================================
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    
+    function isExistingOwner(userId) {
+      return isOwner(userId) && resource != null;
+    }
+    
+    function isParticipant(participants) {
+      return isSignedIn() && request.auth.uid in participants;
+    }
+    
+    function isDriverOrPassenger(driverId, passengerIds) {
+      return isSignedIn() && (
+        request.auth.uid == driverId || 
+        request.auth.uid in passengerIds
+      );
+    }
+    
+    // Helper to check if user is participant in a chat
+    function isChatParticipant(chatData) {
+      return isSignedIn() && (
+        request.auth.uid in chatData.participants ||
+        request.auth.uid in chatData.members ||
+        chatData.participantsMap[request.auth.uid] == true
+      );
+    }
+    
+    // Helper function for admin check
+    function isAdmin() {
+      // In production, check if user has admin role in Firestore
+      // Example: return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+      return false; // Disabled for now - implement based on your admin system
+    }
+    
+    // ============================================
+    // Users Collection
+    // ============================================
+    match /users/{userId} {
+      // Anyone can read user profiles (needed for driver info in rides)
+      allow get: if true;
+      
+      // Allow unauthenticated list queries with limit of 1 for login/signup purposes
+      // This is needed for:
+      // 1. Phone/password login flow where we query by phone number
+      // 2. Duplicate account prevention during signup (checking if phone/email exists)
+      // Security Note: This allows enumeration attacks (checking if phone/email exists)
+      // In production, consider using Cloud Functions for this instead for better security
+      // The limit of 1 prevents bulk data extraction
+      allow list: if request.query.limit <= 1 || isSignedIn();
+      
+      // Users can create their own profile during signup
+      // Allow creation if:
+      // 1. User is authenticated (after OTP verification) AND userId matches auth.uid
+      // 2. Validate required fields including email for duplicate prevention
+      // This allows user creation after phone authentication
+      allow create: if isOwner(userId) && 
+                       request.resource.data.id == userId &&
+                       request.resource.data.keys().hasAll(['id', 'name', 'phone', 'email']) &&
+                       request.resource.data.id is string &&
+                       request.resource.data.name is string &&
+                       request.resource.data.phone is string &&
+                       request.resource.data.email is string;
+      
+      // Users can only update their own profile
+      // Prevent changing critical fields like id, phone, and email (to prevent account hijacking)
+      // Note: Phone and email changes should go through a verification process
+      allow update: if isExistingOwner(userId) &&
+                       request.resource.data.id == resource.data.id &&
+                       request.resource.data.id == userId &&
+                       // Prevent changing phone number (requires verification)
+                       request.resource.data.phone == resource.data.phone &&
+                       // Prevent changing email (requires verification)
+                       request.resource.data.email == resource.data.email;
+      
+      // Users can delete their own profile
+      allow delete: if isExistingOwner(userId);
+      
+      // User notifications subcollection
+      match /notifications/{notificationId} {
+        // Users can read their own notifications
+        allow read: if isOwner(userId);
+        
+        // Authenticated users can write notifications for recipients while
+        // recording themselves as the sender for auditing.
+        allow create: if isSignedIn() &&
+                        request.resource.data.userId == userId &&
+                        request.resource.data.recipientId == userId &&
+                        request.resource.data.senderId == request.auth.uid &&
+                        request.resource.data.keys().hasAll(
+                          ['id', 'userId', 'recipientId', 'title', 'body', 'type', 'read', 'createdAt', 'senderId']
+                        ) &&
+                        request.resource.data.read is bool;
+        
+        allow update: if isOwner(userId) &&
+                         // Only allow updating read flags
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt']) &&
+                         request.resource.data.read is bool;
+        
+        allow delete: if isOwner(userId);
+      }
+    }
+    
+    // ============================================
+    // Rides Collection
+    // ============================================
+    match /rides/{rideId} {
+      // Anyone can read rides (needed for search functionality)
+      allow get: if true;
+      
+      // Anyone can list rides (needed for search)
+      allow list: if true;
+      
+      // Only signed-in users can create rides, and driverId must match auth.uid
+      // Validate required fields
+      allow create: if isSignedIn() && 
+                       request.resource.data.driverId == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['driverId', 'driverName', 'departureCity', 'destinationCity', 'date', 'time', 'availableSeats', 'pricePerSeat']) &&
+                       request.resource.data.availableSeats is int &&
+                       request.resource.data.availableSeats > 0 &&
+                       request.resource.data.pricePerSeat is number &&
+                       request.resource.data.pricePerSeat > 0;
+      
+      // Only the driver can update their own ride
+      // Prevent changing driverId
+      allow update: if isSignedIn() && 
+                       isExistingOwner(resource.data.driverId) &&
+                       request.resource.data.driverId == resource.data.driverId &&
+                       // Ensure availableSeats remains positive if changed
+                       (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['availableSeats']) ||
+                        (request.resource.data.availableSeats is int && request.resource.data.availableSeats >= 0));
+      
+      // Only the driver can delete their own ride
+      allow delete: if isSignedIn() && 
+                       isExistingOwner(resource.data.driverId);
+      
+      // Activity logs subcollection
+      match /activity_logs/{logId} {
+        // Driver and confirmed passengers can read activity logs
+        // Note: Firestore rules don't easily support checking if a user has a confirmed booking
+        // without expensive get() calls. We allow authenticated users and rely on the app
+        // to filter appropriately by checking the user's bookings.
+        // The ActivityLogWidget already filters by rideId, so users only see logs for rides
+        // they have access to through the UI.
+        allow read: if isSignedIn();
+        
+        // Authenticated users can create activity logs (done server-side via services)
+        // Validate required fields based on ActivityLogModel structure
+        allow create: if isSignedIn() &&
+                         request.resource.data.rideId == rideId &&
+                         request.resource.data.keys().hasAll(['rideId', 'type', 'timestamp', 'description', 'actorId', 'actorName', 'actorRole']);
+        
+        // Activity logs should not be updated or deleted (immutable audit trail)
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+    
+    // ============================================
+    // Bookings Collection
+    // ============================================
+    match /bookings/{bookingId} {
+      // Users can read bookings where they are passenger or driver
+      allow get: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      );
+      
+      // Users can list bookings where they are passenger or driver
+      // Note: App should filter by passengerId or driverId in queries
+      allow list: if isSignedIn();
+      
+      // Any signed-in user can create a booking
+      // Must be the passenger creating it
+      // Validate required fields
+      allow create: if isSignedIn() && 
+                       request.resource.data.passengerId == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['rideId', 'passengerId', 'driverId', 'passengerName', 'seatsBooked', 'totalPrice', 'status']) &&
+                       request.resource.data.status == 'pending' &&
+                       request.resource.data.seatsBooked is int &&
+                       request.resource.data.seatsBooked > 0 &&
+                       request.resource.data.totalPrice is number &&
+                       request.resource.data.totalPrice > 0;
+      
+      // Both passenger and driver can update bookings
+      // Driver can update status to 'confirmed' or 'rejected'
+      // Passenger can update status to 'cancelled' (for their own bookings)
+      // System can update status to 'cancelled' (for expired bookings)
+      allow update: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      ) && (
+        // Prevent changing critical fields
+        request.resource.data.passengerId == resource.data.passengerId &&
+        request.resource.data.driverId == resource.data.driverId &&
+        request.resource.data.rideId == resource.data.rideId &&
+        request.resource.data.seatsBooked == resource.data.seatsBooked &&
+        // Status transitions are validated in application code
+        // Note: 'rejected' status is not used - drivers cancel bookings instead
+        request.resource.data.status in ['pending', 'confirmed', 'cancelled']
+      );
+      
+      // Both passenger and driver can delete bookings (though typically we use status='cancelled' instead)
+      allow delete: if isSignedIn() && (
+        resource.data.passengerId == request.auth.uid ||
+        resource.data.driverId == request.auth.uid
+      );
+    }
+    
+    // ============================================
+    // Chats Collection
+    // ============================================
+    match /chats/{chatId} {
+      // Only participants can read chat metadata
+      allow get: if isSignedIn() && (
+        request.auth.uid in resource.data.participants ||
+        request.auth.uid in resource.data.members ||
+        request.auth.uid in resource.data.participantsMap
+      );
+      
+      // Users can list chats where they are a participant
+      // Note: App should filter by participants/members in queries
+      allow list: if isSignedIn();
+      
+      // Participants can create chat documents
+      allow create: if isSignedIn() && (
+        request.auth.uid in request.resource.data.participants ||
+        request.auth.uid in request.resource.data.members ||
+        request.auth.uid == request.resource.data.createdBy
+      );
+      
+      // Participants can update chat metadata (e.g., lastMessage)
+      allow update: if isSignedIn() && (
+        request.auth.uid in resource.data.participants ||
+        request.auth.uid in resource.data.members
+      ) && (
+        request.resource.data.participants == resource.data.participants &&
+        request.resource.data.members == resource.data.members
+      );
+      
+      // Participants can delete chat (optional, usually not needed)
+      allow delete: if isSignedIn() && (
+        request.auth.uid in resource.data.participants ||
+        request.auth.uid in resource.data.members
+      );
+      
+      // Messages subcollection
+      match /messages/{messageId} {
+        // Only participants can read messages
+        allow get: if isSignedIn() && (
+          request.auth.uid == resource.data.senderId ||
+          request.auth.uid == resource.data.receiverId
+        );
+        
+        // Users can list messages in chats they participate in
+        // Note: App should only query messages for chats the user has access to
+        // The get rule above ensures individual message access is restricted
+        allow list: if isSignedIn() && 
+                      exists(/databases/$(database)/documents/chats/$(chatId)) &&
+                      isChatParticipant(get(/databases/$(database)/documents/chats/$(chatId)).data);
+        
+        // Users can only send messages as themselves
+        // Also verify they are a participant in the chat
+        allow create: if isSignedIn() && 
+                         request.resource.data.senderId == request.auth.uid &&
+                         request.resource.data.chatId == chatId &&
+                         request.resource.data.keys().hasAll(['senderId', 'receiverId', 'chatId', 'text', 'timestamp']) &&
+                         exists(/databases/$(database)/documents/chats/$(chatId)) &&
+                         isChatParticipant(get(/databases/$(database)/documents/chats/$(chatId)).data);
+        
+        // Users can update their own messages (e.g., mark as read)
+        allow update: if isSignedIn() && (
+          resource.data.senderId == request.auth.uid ||
+          resource.data.receiverId == request.auth.uid
+        ) && (
+          request.resource.data.senderId == resource.data.senderId &&
+          request.resource.data.receiverId == resource.data.receiverId &&
+          request.resource.data.chatId == resource.data.chatId
+        );
+        
+        // Users can delete their own messages
+        allow delete: if isSignedIn() && 
+                         resource.data.senderId == request.auth.uid;
+      }
+    }
+    
+    // ============================================
+    // Live Locations Collection
+    // ============================================
+    match /live_locations/{rideId} {
+      // Driver and confirmed passengers can read live location
+      allow get: if isSignedIn() && (
+        request.auth.uid == resource.data.driver_id ||
+        request.auth.uid in resource.data.passenger_ids
+      );
+      
+      // Users can list live locations (app should filter appropriately)
+      allow list: if isSignedIn();
+      
+      // Only driver can create/update live location
+      // Validate required fields
+      allow create: if isSignedIn() && 
+                       request.resource.data.driver_id == request.auth.uid &&
+                       request.resource.data.ride_id == rideId &&
+                       request.resource.data.keys().hasAll(['ride_id', 'driver_id', 'passenger_ids', 'is_sharing_active']) &&
+                       request.resource.data.passenger_ids is list &&
+                       request.resource.data.is_sharing_active is bool;
+      
+      // Only driver can update their own live location
+      // Prevent changing driver_id or ride_id
+      allow update: if isSignedIn() && 
+                       isExistingOwner(resource.data.driver_id) &&
+                       request.resource.data.driver_id == resource.data.driver_id &&
+                       request.resource.data.ride_id == resource.data.ride_id &&
+                       // Ensure passenger_ids is always a list
+                       request.resource.data.passenger_ids is list;
+      
+      // Only driver can delete/stop sharing location
+      allow delete: if isSignedIn() && 
+                       isExistingOwner(resource.data.driver_id);
+    }
+    
+    // ============================================
+    // Emergency Contacts Collection
+    // ============================================
+    match /emergency_contacts/{contactId} {
+      // Users can read their own emergency contacts
+      allow read: if isSignedIn() && 
+                     resource.data.user_id == request.auth.uid;
+      
+      // Users can list their own emergency contacts
+      allow list: if isSignedIn();
+      
+      // Users can create their own emergency contacts
+      allow create: if isSignedIn() && 
+                       request.resource.data.user_id == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['user_id', 'name', 'phone_number']) &&
+                       request.resource.data.name is string &&
+                       request.resource.data.phone_number is string;
+      
+      // Users can update their own emergency contacts
+      allow update: if isSignedIn() && 
+                       isExistingOwner(resource.data.user_id) &&
+                       request.resource.data.user_id == resource.data.user_id;
+      
+      // Users can delete their own emergency contacts
+      allow delete: if isSignedIn() && 
+                       isExistingOwner(resource.data.user_id);
+    }
+    
+    // ============================================
+    // Safety Links Collection
+    // ============================================
+    match /safety_links/{linkId} {
+      // Users can read their own safety links
+      // Public can read by share token (handled via query, not get)
+      allow read: if isSignedIn() && 
+                     resource.data.user_id == request.auth.uid;
+      
+      // Public read by token (for public safety link screen)
+      // Note: This is handled via queries with share_token filter
+      allow list: if true; // Public can query by share_token
+      
+      // Users can create their own safety links
+      allow create: if isSignedIn() && 
+                       request.resource.data.user_id == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['user_id', 'share_token']) &&
+                       request.resource.data.share_token is string;
+      
+      // Users can update their own safety links
+      allow update: if isSignedIn() && 
+                       isExistingOwner(resource.data.user_id) &&
+                       request.resource.data.user_id == resource.data.user_id;
+      
+      // Users can delete their own safety links
+      allow delete: if isSignedIn() && 
+                       isExistingOwner(resource.data.user_id);
+    }
+
+    // Public-facing safety link cache (share token keyed)
+    match /safety_links_public/{shareToken} {
+      // Allow anyone with the token to fetch the public payload
+      allow get: if true;
+      // Prevent enumeration of all tokens
+      allow list: if false;
+      // Only the owner can create/update/delete their public record
+      allow create: if isSignedIn() &&
+                       request.resource.data.user_id == request.auth.uid;
+      allow update, delete: if isSignedIn() &&
+                               resource.data.user_id == request.auth.uid;
+    }
+    
+    // ============================================
+    // Emergency Contact Verifications Collection
+    // ============================================
+    match /emergency_contact_verifications/{verificationId} {
+      // Only system can read/write verification codes
+      // In production, this should be handled server-side only
+      allow read, write: if false; // Disable client-side access for security
+    }
+
+    // ============================================
+    // Safety Sessions
+    // ============================================
+    match /safety_sessions/{sessionId} {
+      allow get: if isSignedIn() && (resource.data.user_id == request.auth.uid || isAdmin());
+      allow list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.user_id == request.auth.uid && request.resource.data.keys().hasAll(['user_id', 'ride_id', 'started_at', 'is_active']) && request.resource.data.is_active is bool;
+      allow update: if isSignedIn() && (resource.data.user_id == request.auth.uid || isAdmin()) && request.resource.data.user_id == resource.data.user_id;
+      allow delete: if isSignedIn() && (resource.data.user_id == request.auth.uid || isAdmin());
+    }
+
+    // ============================================
+    // Safety Events (Audit Log)
+    // ============================================
+    match /safety_events/{eventId} {
+      allow get: if isSignedIn() && (resource.data.user_id == request.auth.uid || isAdmin());
+      allow list: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.user_id == request.auth.uid && request.resource.data.keys().hasAll(['user_id', 'event_type', 'timestamp']) && request.resource.data.event_type is string;
+      allow update: if false; // Immutable audit log
+      allow delete: if isAdmin();
+    }
+
+    // ============================================
+    // Admin Alerts
+    // ============================================
+    match /admin_alerts/{alertId} {
+      allow get, list: if isAdmin();
+      allow create: if isSignedIn(); // System can create alerts
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ============================================
+    // Reviews Collection
+    // ============================================
+    match /reviews/{reviewId} {
+      // Anyone can read reviews (for public profiles)
+      allow get: if true;
+      
+      // Authenticated users can list reviews
+      allow list: if isSignedIn();
+      
+      // Only reviewer can create their own review
+      allow create: if isSignedIn() && 
+                       request.resource.data.reviewer_id == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['ride_id', 'booking_id', 'reviewer_id', 'reviewed_user_id', 'rating', 'created_at']) &&
+                       request.resource.data.rating is int &&
+                       request.resource.data.rating >= 1 &&
+                       request.resource.data.rating <= 5;
+      
+      // Reviews are immutable (no updates)
+      allow update: if false;
+      
+      // Only reviewer or admin can delete
+      allow delete: if isSignedIn() && (resource.data.reviewer_id == request.auth.uid || isAdmin());
+    }
+
+    // ============================================
+    // Verifications Collection
+    // ============================================
+    match /verifications/{verificationId} {
+      // Users can read their own verifications
+      allow get: if isSignedIn() && resource.data.user_id == request.auth.uid;
+      
+      // Admins can list all verifications
+      allow list: if isAdmin();
+      
+      // Users can create their own verifications
+      allow create: if isSignedIn() && 
+                       request.resource.data.user_id == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['user_id', 'type', 'status', 'submitted_at']) &&
+                       request.resource.data.type is string &&
+                       request.resource.data.status is string;
+      
+      // Only system (via admin) can update verification status
+      allow update: if isAdmin() || 
+                       (isSignedIn() && 
+                        resource.data.user_id == request.auth.uid &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['document_url', 'selfie_url', 'extracted_data', 'metadata']));
+      
+      // Only admin can delete verifications
+      allow delete: if isAdmin();
+    }
+
+    // ============================================
+    // Vehicles Collection
+    // ============================================
+    match /vehicles/{vehicleId} {
+      // Anyone can read vehicles (for ride details)
+      allow get: if true;
+      
+      // Authenticated users can list vehicles
+      allow list: if isSignedIn();
+      
+      // Users can create their own vehicles
+      allow create: if isSignedIn() && 
+                       request.resource.data.user_id == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['user_id', 'brand', 'model', 'color', 'registration_number', 'created_at']) &&
+                       request.resource.data.brand is string &&
+                       request.resource.data.model is string &&
+                       request.resource.data.color is string &&
+                       request.resource.data.registration_number is string;
+      
+      // Users can update their own vehicles
+      allow update: if isSignedIn() && 
+                       isExistingOwner(resource.data.user_id) &&
+                       request.resource.data.user_id == resource.data.user_id;
+      
+      // Users can delete their own vehicles
+      allow delete: if isSignedIn() && 
+                       isExistingOwner(resource.data.user_id);
+    }
+
+    // ============================================
+    // User Reports Collection
+    // ============================================
+    match /user_reports/{reportId} {
+      // Users can read their own reports
+      allow get: if isSignedIn() && 
+                    (resource.data.reporter_id == request.auth.uid || 
+                     resource.data.reported_user_id == request.auth.uid ||
+                     isAdmin());
+      
+      // Admins can list all reports
+      allow list: if isAdmin();
+      
+      // Users can create reports
+      allow create: if isSignedIn() && 
+                       request.resource.data.reporter_id == request.auth.uid &&
+                       request.resource.data.keys().hasAll(['reporter_id', 'reported_user_id', 'reason', 'description', 'status', 'created_at']) &&
+                       request.resource.data.reason is string &&
+                       request.resource.data.description is string &&
+                       request.resource.data.status is string;
+      
+      // Only admin can update report status
+      allow update: if isAdmin();
+      
+      // Only admin can delete reports
+      allow delete: if isAdmin();
+    }
+  }
+}
